@@ -21,6 +21,10 @@ from datetime import datetime, timedelta
 from dotenv import load_dotenv
 import builtins
 import random
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 # Pastikan folder scripts ini terbaca di sys.path
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +33,9 @@ if SCRIPT_DIR not in sys.path:
 
 # Global dictionary untuk menyimpan nama kamera berdasarkan ID
 camera_names = {}
+thread_lock = threading.Lock()
+active_threads = {}    # cam_id -> (Thread, Event)
+active_processes = {}  # cam_id -> Popen
 
 # Load Environment Variables dari file .env
 load_dotenv('/home/aay/cctv-scripts/.env')
@@ -147,7 +154,7 @@ def sync_go2rtc_config_from_db():
         
         if response.status_code != 200:
             print(f"❌ Gagal ambil config dari API: {response.status_code}")
-            return []
+            return None
 
         data = response.json()
         streams_from_api = data.get('streams', {})
@@ -164,8 +171,9 @@ def sync_go2rtc_config_from_db():
             print(f"⚠️ Tidak ada kamera yang ditugaskan untuk Node IP: {NODE_IP}")
             return []
 
-        # Susun struktur YAML untuk go2rtc
+        # Susun struktur YAML untuk go2rtc (pertahankan api listen 127.0.0.1:1984)
         new_config = {
+            'api': {'listen': '127.0.0.1:1984', 'origin': '*'},
             'streams': streams_from_api,
             'rtsp': {'listen': ':8554'}
         }
@@ -184,34 +192,37 @@ def sync_go2rtc_config_from_db():
             with open(GO2RTC_CONFIG_PATH, 'w') as f:
                 yaml.dump(new_config, f, default_flow_style=False)
             
-            # Beritahu go2rtc untuk reload via API (Coba POST dan GET)
+            # Hot-reload per stream via Go2RTC API agar kamera lain tidak terputus!
             reloaded = False
             try:
-                # Coba POST dulu
-                r = requests.post("http://localhost:1984/api/reload", timeout=3)
-                if r.status_code == 200:
+                old_streams = current_config.get('streams') or {}
+                # Pastikan Go2RTC API hidup
+                check_r = requests.get("http://127.0.0.1:1984/api/streams", timeout=3)
+                if check_r.status_code == 200:
+                    # Hapus stream yang sudah tidak ada
+                    for s_name in set(old_streams.keys()) - set(streams_from_api.keys()):
+                        requests.delete("http://127.0.0.1:1984/api/streams", params={'src': s_name}, timeout=3)
+                    # Tambah atau update stream yang baru/berubah
+                    for s_name, s_sources in streams_from_api.items():
+                        if old_streams.get(s_name) != s_sources:
+                            src_val = s_sources[0] if isinstance(s_sources, list) and s_sources else s_sources
+                            requests.put("http://127.0.0.1:1984/api/streams", params={'name': s_name, 'src': src_val}, timeout=3)
                     reloaded = True
-                    print("✅ Go2RTC Configuration Reloaded via API (POST).")
-                else:
-                    # Coba GET jika POST gagal
-                    r = requests.get("http://localhost:1984/api/reload", timeout=3)
-                    if r.status_code == 200:
-                        reloaded = True
-                        print("✅ Go2RTC Configuration Reloaded via API (GET).")
+                    print("✅ Go2RTC Streams Hot-Reloaded via API (tanpa restart service).", flush=True)
             except Exception as e:
-                print(f"⚠️ API Reload gagal: {e}")
+                print(f"⚠️ API Hot-Reload gagal: {e}", flush=True)
 
-            # FALLBACK: Jika API gagal, paksa restart service
+            # FALLBACK: Restart hanya jika Go2RTC API benar-benar tidak bisa dihubungi
             if not reloaded:
-                print("⚙️ Melakukan Fallback: Restarting go2rtc service...")
+                print("⚙️ Melakukan Fallback: Restarting go2rtc service...", flush=True)
                 subprocess.run(['sudo', 'systemctl', 'restart', 'go2rtc'])
-                print("✅ Go2RTC Service Restarted.")
+                print("✅ Go2RTC Service Restarted.", flush=True)
 
         return cameras_list
 
     except Exception as e:
         print(f"❌ Error Sync Config from API: {e}")
-        return []
+        return None
 
 def ai_queue_worker(worker_id=1):
     """
@@ -284,25 +295,53 @@ def ai_queue_worker(worker_id=1):
                 pass
             time.sleep(2)
 
-def record_worker(cam_id, stream_url):
+def terminate_process_safely(proc, cam_label="CAM"):
+    """Menghentikan proses FFmpeg secara aman (SIGTERM lalu SIGKILL jika macet)."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            print(f"💀 [{cam_label}] Proses FFmpeg dihentikan.", flush=True)
+    except Exception:
+        pass
+
+def record_worker(cam_id, stream_url, stop_event):
     """Worker rekaman individu per kamera (Fragmented MP4 with AAC audio)"""
-    # 🕒 Jeda acak (0-15 detik) untuk mencegah "Connection Spike" saat start up
-    time.sleep(random.uniform(0.5, 15.0))
+    # 🕒 Jeda acak (0.5-15 detik) untuk mencegah "Connection Spike" saat start up
+    if stop_event.wait(random.uniform(0.5, 15.0)):
+        return
     print(f"🔴 Thread auto-recording Kamera {cam_id} dimulai.", flush=True)
     
     is_first_chunk = True
     
-    while True:
+    while not stop_event.is_set():
         # Update nama label setiap loop agar sinkron dengan Master
         cam_label = camera_names.get(cam_id, f"ID_{cam_id}")
-        
-        # Cek apakah ada sinyal untuk berhenti
-        if stop_signals.get(cam_id):
-            print(f"👋 [{cam_label}] Thread dihentikan (Sinyal STOP diterima).", flush=True)
-            break
 
         try:
+            # Tambahkan delay kecil acak sebelum chunk berikutnya agar 300+ kamera tidak sinkron sempurna
+            if not is_first_chunk:
+                if stop_event.wait(random.uniform(0.1, 3.0)):
+                    break
+
             now = datetime.now()
+            next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            seconds_until_midnight = int((next_midnight - now).total_seconds())
+
+            # Jika tersisa < 3 detik menuju tengah malam, tunggu pergantian hari agar langsung mulai di 00:00
+            if seconds_until_midnight < 3:
+                if stop_event.wait(seconds_until_midnight + 0.2):
+                    break
+                now = datetime.now()
+                next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                seconds_until_midnight = int((next_midnight - now).total_seconds())
+
             date_folder = now.strftime('%Y-%m-%d')
             folder_path = f"{STORAGE_BASE_PATH}/{date_folder}"
             os.makedirs(folder_path, exist_ok=True)
@@ -316,9 +355,10 @@ def record_worker(cam_id, stream_url):
             if is_first_chunk:
                 current_duration = random.randint(10, RECORD_DURATION - 10)
                 is_first_chunk = False
-            else:
-                # Tambahkan delay kecil acak agar tidak sinkron sempurna pada chunk berikutnya
-                time.sleep(random.uniform(0.1, 3.0))
+
+            # Batasi durasi agar tidak melewati 00:00 (ganti hari), sehingga hari baru selalu mulai dari 00:00
+            if current_duration > seconds_until_midnight:
+                current_duration = seconds_until_midnight
             
             # 🎬 DAFTARKAN AWAL KE DATABASE (Agar muncul di dashboard Playback seketika)
             # Hitung detik sejak tengah malam (Agar timeline Dashboard benar)
@@ -326,29 +366,32 @@ def record_worker(cam_id, stream_url):
             now_str = now.strftime('%Y-%m-%d %H:%M:%S')
             try:
                 conn = get_db_connection()
-                cur = conn.cursor()
-                # DEBUG SQL
-                print(f"🛠️ [SQL DEBUG] Inserting: {cam_id}, {date_folder}, {final_filename}, {start_time}, {current_duration}s", flush=True)
-                
-                cur.execute("""
-                    INSERT INTO recordings (cctv_id, date, filename, start_time, duration, size_mb, created_at, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT DO NOTHING
-                """, (cam_id, date_folder, final_filename, start_time, current_duration, 0, now_str, now_str))
-                conn.commit()
-                cur.close()
-                conn.close()
-                print(f"📡 [{cam_label}] Rekaman terdaftar di Master: {final_filename}", flush=True)
+                if conn:
+                    cur = conn.cursor()
+                    # DEBUG SQL
+                    print(f"🛠️ [SQL DEBUG] Inserting: {cam_id}, {date_folder}, {final_filename}, {start_time}, {current_duration}s", flush=True)
+                    
+                    cur.execute("""
+                        INSERT INTO recordings (cctv_id, date, filename, start_time, duration, size_mb, created_at, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT DO NOTHING
+                    """, (cam_id, date_folder, final_filename, start_time, current_duration, 0, now_str, now_str))
+                    conn.commit()
+                    cur.close()
+                    conn.close()
+                    print(f"📡 [{cam_label}] Rekaman terdaftar di Master: {final_filename}", flush=True)
             except psycopg2.errors.ForeignKeyViolation:
                 print(f"❌ [{cam_label}] Kamera sudah tidak ada di Database Master. Mematikan thread...", flush=True)
-                stop_signals[cam_id] = True
+                stop_event.set()
                 break
             except Exception as e:
                 print(f"⚠️ [{cam_label}] Gagal pendaftaran awal: {e}", flush=True)
 
+            if stop_event.is_set():
+                break
+
             # 🎥 MULAI REKAMAN (Standard MP4 tanpa +faststart)
-            # Karena tanpa +faststart, FFmpeg akan menaruh 'moov' di akhir file, sehingga exit secara instan (0 detik gap)
-            # Ini akan menghemat 50% I/O load (NFS) karena kita tidak perlu membaca & menulis ulang file sebesar 150MB!
+            # Python p.wait(timeout=current_duration + 30) menjaga agar FFmpeg tidak hang selamanya saat jaringan putus
             ffmpeg_cmd = [
                 'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
                 '-rtsp_transport', 'tcp',
@@ -360,35 +403,47 @@ def record_worker(cam_id, stream_url):
             ]
             
             p = subprocess.Popen(ffmpeg_cmd)
-            active_processes[cam_id] = p
-            p.wait()
+            with thread_lock:
+                active_processes[cam_id] = p
+
+            try:
+                p.wait(timeout=current_duration + 30)
+            except subprocess.TimeoutExpired:
+                print(f"⏰ [{cam_label}] FFmpeg timeout melebihi {current_duration + 30}s, menghentikan paksa...", flush=True)
+                terminate_process_safely(p, cam_label)
+            finally:
+                with thread_lock:
+                    if active_processes.get(cam_id) is p:
+                        active_processes.pop(cam_id, None)
+
+            if stop_event.is_set():
+                print(f"👋 [{cam_label}] Thread dihentikan (Sinyal STOP diterima).", flush=True)
+                break
             
             # Proteksi: Jika FFmpeg mati terlalu cepat (error), beri jeda acak agar tidak spam DB dan NFS (mencegah Thundering Herd)
-            if (datetime.now() - now).seconds < 10:
+            if (datetime.now() - now).total_seconds() < 10:
                 retry_delay = random.uniform(10.0, 45.0)
                 print(f"⚠️ [CAM {cam_id}] Rekaman terhenti terlalu cepat. Jeda acak {retry_delay:.1f} detik...", flush=True)
-                time.sleep(retry_delay)
+                if stop_event.wait(retry_delay):
+                    break
                 continue
-            
-            # Hapus dari daftar proses aktif
-            if cam_id in active_processes:
-                active_processes.pop(cam_id)
 
             # 🏁 UPDATE DATABASE SAAT SELESAI
             if os.path.exists(final_path):
                 file_size_mb = round(os.path.getsize(final_path) / (1024 * 1024), 2)
                 try:
                     conn = get_db_connection()
-                    cur = conn.cursor()
-                    cur.execute("""
-                        UPDATE recordings 
-                        SET size_mb = %s, updated_at = %s 
-                        WHERE cctv_id = %s AND filename = %s
-                    """, (file_size_mb, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), cam_id, final_filename))
-                    conn.commit()
-                    cur.close()
-                    conn.close()
-                    print(f"🎬 [{cam_label}] Rekaman selesai & diperbarui: {final_filename} ({file_size_mb} MB)", flush=True)
+                    if conn:
+                        cur = conn.cursor()
+                        cur.execute("""
+                            UPDATE recordings 
+                            SET size_mb = %s, updated_at = %s 
+                            WHERE cctv_id = %s AND filename = %s
+                        """, (file_size_mb, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), cam_id, final_filename))
+                        conn.commit()
+                        cur.close()
+                        conn.close()
+                        print(f"🎬 [{cam_label}] Rekaman selesai & diperbarui: {final_filename} ({file_size_mb} MB)", flush=True)
                 except Exception as e:
                     print(f"❌ [{cam_label}] Gagal update hasil ke DB: {e}", flush=True)
 
@@ -402,16 +457,31 @@ def record_worker(cam_id, stream_url):
             
         except Exception as e:
             print(f"❌ [{cam_label}] Worker Error: {e}", flush=True)
-            time.sleep(10)
+            if stop_event.wait(10):
+                break
 
 if __name__ == '__main__':
+    # Cegah instance ganda sync_node.py berjalan bersamaan
+    lock_file = None
+    if fcntl is not None:
+        lock_file = open('/tmp/cctv_sync_node.lock', 'w')
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("❌ sync_node.py sudah berjalan di proses lain! Keluar untuk mencegah thread ganda.", flush=True)
+            sys.exit(1)
+
     print(f"🚀 CCTV Node Agent Started (Node IP: {NODE_IP})", flush=True)
     print(f"📡 DEBUG: Mengambil config pertama kali...", flush=True)
 
     # 1. Jalankan sinkronisasi pertama kali saat startup
     try:
         cameras = sync_go2rtc_config_from_db()
-        print(f"✅ DEBUG: Config awal berhasil diambil. Total {len(cameras)} kamera.", flush=True)
+        if cameras is None:
+            print("⚠️ DEBUG: Gagal ambil config awal (Master tidak terjangkau). Tetap lanjut ke listener...", flush=True)
+            cameras = []
+        else:
+            print(f"✅ DEBUG: Config awal berhasil diambil. Total {len(cameras)} kamera.", flush=True)
     except Exception as e:
         print(f"⚠️ DEBUG: Gagal ambil config awal: {e}. Tetap lanjut ke listener...", flush=True)
         cameras = []
@@ -426,43 +496,41 @@ if __name__ == '__main__':
         for w_id in range(1, AI_WORKERS_COUNT + 1):
             threading.Thread(target=ai_queue_worker, args=(w_id,), daemon=True).start()
     
-    active_threads = {}
-    active_processes = {} # Melacak proses FFmpeg yang sedang jalan
-    stop_signals = {} # Sinyal untuk menghentikan thread zombi
-    
     def manage_recording_threads(cameras_list):
+        if cameras_list is None:
+            print("⚠️ Daftar kamera tidak valid (API error), mempertahankan thread perekaman yang sedang berjalan.", flush=True)
+            return
+
         current_cam_ids = [cam['id'] for cam in cameras_list]
-        
-        # A. Matikan thread untuk kamera yang sudah tidak ada di list Node ini
         stopped_count = 0
-        for cam_id in list(active_threads.keys()):
-            if cam_id not in current_cam_ids:
-                cam_label = camera_names.get(cam_id, f"ID_{cam_id}")
-                print(f"🛑 [{cam_label}] Tidak lagi di Node ini. Mematikan paksa...", flush=True)
-                stop_signals[cam_id] = True # Kirim sinyal stop ke thread
-                
-                # BUKAN CUMA SINYAL, TAPI KILL PROSESNYA JUGA
-                if cam_id in active_processes:
-                    try:
-                        active_processes[cam_id].terminate()
-                        print(f"💀 [{cam_label}] Proses FFmpeg dihentikan paksa.", flush=True)
-                    except:
-                        pass
-                
-                active_threads.pop(cam_id)
-                stopped_count += 1
-        
-        # B. Mulai thread untuk kamera baru
         started_count = 0
-        for cam in cameras_list:
-            cam_id = cam['id']
-            if cam_id not in active_threads or not active_threads[cam_id].is_alive():
-                print(f"🌟 [CAM {cam_id}] Memulai thread auto-recording baru", flush=True)
-                stop_signals[cam_id] = False # Reset sinyal stop
-                t = threading.Thread(target=record_worker, args=(cam_id, cam['url']), daemon=True)
-                t.start()
-                active_threads[cam_id] = t
-                started_count += 1
+
+        with thread_lock:
+            # A. Matikan thread untuk kamera yang sudah tidak ada di list Node ini
+            for cam_id in list(active_threads.keys()):
+                if cam_id not in current_cam_ids:
+                    cam_label = camera_names.get(cam_id, f"ID_{cam_id}")
+                    print(f"🛑 [{cam_label}] Tidak lagi di Node ini. Mematikan paksa...", flush=True)
+                    old_thread, old_stop_event = active_threads.pop(cam_id)
+                    old_stop_event.set()
+                    proc = active_processes.pop(cam_id, None)
+                    terminate_process_safely(proc, cam_label)
+                    stopped_count += 1
+            
+            # B. Mulai thread untuk kamera baru (hanya jika thread lama benar-benar mati)
+            for cam in cameras_list:
+                cam_id = cam['id']
+                existing = active_threads.get(cam_id)
+                if existing is None or not existing[0].is_alive():
+                    if existing is not None:
+                        # Pastikan sinyal stop thread lama tetap aktif sebelum membuat yang baru
+                        existing[1].set()
+                    print(f"🌟 [CAM {cam_id}] Memulai thread auto-recording baru", flush=True)
+                    stop_event = threading.Event()
+                    t = threading.Thread(target=record_worker, args=(cam_id, cam['url'], stop_event), daemon=True)
+                    t.start()
+                    active_threads[cam_id] = (t, stop_event)
+                    started_count += 1
         
         if started_count > 0 or stopped_count > 0:
             print(f"📊 Summary: {started_count} Started, {stopped_count} Stopped.", flush=True)
@@ -472,23 +540,39 @@ if __name__ == '__main__':
     time.sleep(2) # Beri waktu Go2RTC startup
     manage_recording_threads(cameras)
 
-    # 3. Setup Listener Real-time
+    # 3. Setup Listener Real-time (dengan auto-retry jika DB Master belum siap saat jaringan baru pulih)
     print(f"📡 DEBUG: Menghubungkan ke Listener Database {DB_HOST}...", flush=True)
-    conn = get_db_connection()
-    if not conn:
-        print("❌ DEBUG: Gagal konek ke DB untuk listener. Keluar...", flush=True)
-        exit(1)
-
-    print(f"✅ DEBUG: Koneksi DB listener sukses. Menyiapkan LISTEN...", flush=True)
-    conn.set_isolation_level(psycopg2.extensions.ISOLATION_LEVEL_AUTOCOMMIT)
-    curs = conn.cursor()
-    
-    print("👂 DEBUG: Menjalankan perintah LISTEN cctv_update...", flush=True)
-    curs.execute("LISTEN cctv_update;")
-    print("✅ LISTENER AKTIF. Menunggu sinyal real-time...", flush=True)
+    conn = None
+    while conn is None:
+        conn = get_db_connection()
+        if conn:
+            conn.set_isolation_level(psycopg2.extensions.ISOLATION_LEVEL_AUTOCOMMIT)
+            curs = conn.cursor()
+            print("👂 DEBUG: Menjalankan perintah LISTEN cctv_update...", flush=True)
+            curs.execute("LISTEN cctv_update;")
+            print("✅ LISTENER AKTIF. Menunggu sinyal real-time...", flush=True)
+            # Jika startup awal gagal mengambil kamera karena jaringan mati, coba sync ulang setelah DB konek
+            if not active_threads:
+                recovered_cameras = sync_go2rtc_config_from_db()
+                if recovered_cameras is not None:
+                    manage_recording_threads(recovered_cameras)
+        else:
+            print("⚠️ DEBUG: Gagal konek ke DB untuk listener. Coba lagi dalam 5 detik...", flush=True)
+            time.sleep(5)
 
     while True:
         try:
+            if conn is None:
+                conn = get_db_connection()
+                if conn:
+                    conn.set_isolation_level(psycopg2.extensions.ISOLATION_LEVEL_AUTOCOMMIT)
+                    curs = conn.cursor()
+                    curs.execute("LISTEN cctv_update;")
+                    print("🔄 Reconnected & Listening again.", flush=True)
+                else:
+                    time.sleep(5)
+                    continue
+
             # Poll koneksi database
             conn.poll()
             while conn.notifies:
@@ -499,11 +583,10 @@ if __name__ == '__main__':
                 if payload == NODE_IP or payload == 'ALL':
                     print("🔄 SINKRONISASI OTOMATIS DIMULAI...", flush=True)
                     updated_cameras = sync_go2rtc_config_from_db()
-                    
-                    # ⏳ Jeda 2 detik agar Go2RTC siap sebelum direkam
-                    time.sleep(2)
-                    
-                    manage_recording_threads(updated_cameras)
+                    if updated_cameras is not None:
+                        # ⏳ Jeda 2 detik agar Go2RTC siap sebelum direkam
+                        time.sleep(2)
+                        manage_recording_threads(updated_cameras)
                 else:
                     print(f"⏭️ Notifikasi diabaikan. Payload '{payload}' tidak cocok.", flush=True)
             
@@ -512,13 +595,19 @@ if __name__ == '__main__':
                         
         except (psycopg2.DatabaseError, psycopg2.OperationalError) as e:
             print(f"⚠️ Koneksi terputus: {e}. Mencoba reconnect dalam 5 detik...", flush=True)
+            try:
+                if conn:
+                    conn.close()
+            except Exception:
+                pass
+            conn = None
             time.sleep(5)
-            conn = get_db_connection()
-            if conn:
-                conn.set_isolation_level(psycopg2.extensions.ISOLATION_LEVEL_AUTOCOMMIT)
-                curs = conn.cursor()
-                curs.execute("LISTEN cctv_update;")
-                print("🔄 Reconnected & Listening again.", flush=True)
         except Exception as e:
             print(f"❌ Error in listener loop: {e}", flush=True)
+            try:
+                if conn:
+                    conn.close()
+            except Exception:
+                pass
+            conn = None
             time.sleep(5)

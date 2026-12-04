@@ -367,7 +367,7 @@
                         <!-- 3. FAKULTAS FILTER -->
                         <div class="relative group">
                             <i class="fas fa-layer-group absolute left-2.5 top-1/2 transform -translate-y-1/2 text-slate-400 text-[10px] group-focus-within:text-cyan-500 transition-colors pointer-events-none"></i>
-                            <select x-model="filterFaculty" class="w-full pl-7 pr-6 py-1.5 text-[10px] font-medium text-slate-600 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100 appearance-none transition-all cursor-pointer truncate shadow-sm">
+                            <select x-model="filterFaculty" @change="onFacultyChange()" class="w-full pl-7 pr-6 py-1.5 text-[10px] font-medium text-slate-600 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100 appearance-none transition-all cursor-pointer truncate shadow-sm">
                                 <option value="">Semua Fakultas</option>
                                 @foreach($faculties as $fakultas)
                                     <option value="{{ $fakultas }}">{{ $fakultas }}</option>
@@ -381,9 +381,9 @@
                             <i class="fas fa-building absolute left-2.5 top-1/2 transform -translate-y-1/2 text-slate-400 text-[10px] group-focus-within:text-cyan-500 transition-colors pointer-events-none"></i>
                             <select x-model="filterBuilding" class="w-full pl-7 pr-6 py-1.5 text-[10px] font-medium text-slate-600 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100 appearance-none transition-all cursor-pointer truncate shadow-sm">
                                 <option value="">Semua Gedung</option>
-                                @foreach($buildings as $b)
-                                    <option value="{{ $b->nama_gedung }}">{{ $b->nama_gedung }}</option>
-                                @endforeach
+                                <template x-for="b in filteredBuildings" :key="b.id">
+                                    <option :value="b.name" x-text="b.name"></option>
+                                </template>
                             </select>
                             <i class="fas fa-chevron-down absolute right-2.5 top-1/2 transform -translate-y-1/2 text-slate-400 text-[9px] pointer-events-none"></i>
                         </div>
@@ -544,6 +544,16 @@
             return {
                 gridSize: 1, activeSlots: {}, selectedSlot: null, showSidebar: true, showTimeline: true,
                 search: '', filterFaculty: '', filterBuilding: '', filterServer: '', filterPlacement: '', currentHost: window.location.hostname, isFullscreen: false,
+                buildingsList: @json($buildings->map(fn($b) => ['id' => $b->id, 'name' => $b->nama_gedung, 'faculty' => $b->fakultas ?? ''])->values()),
+                get filteredBuildings() {
+                    if (!this.filterFaculty) return this.buildingsList;
+                    return this.buildingsList.filter(b => b.faculty === this.filterFaculty);
+                },
+                onFacultyChange() {
+                    if (this.filterBuilding && !this.filteredBuildings.some(b => b.name === this.filterBuilding)) {
+                        this.filterBuilding = '';
+                    }
+                },
                 isDragging: false, presetsOpen: false, showPresetModal: false, newPresetName: '',
                 showDeletePresetModal: false, presetToDeleteIndex: null, presetToDeleteName: '',
                 

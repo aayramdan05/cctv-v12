@@ -237,7 +237,7 @@
                 <!-- Filters row (Searchable custom dropdown list for Building) -->
                 <div class="grid grid-cols-2 gap-2">
                     <div class="relative">
-                        <select x-model="filterFaculty" class="w-full pl-3 pr-8 py-1.5 text-[10px] font-bold text-slate-500 bg-slate-50 rounded-xl border border-slate-200 focus:border-cyan-500 focus:ring-0 appearance-none cursor-pointer truncate shadow-sm">
+                        <select x-model="filterFaculty" @change="onFacultyChange()" class="w-full pl-3 pr-8 py-1.5 text-[10px] font-bold text-slate-500 bg-slate-50 rounded-xl border border-slate-200 focus:border-cyan-500 focus:ring-0 appearance-none cursor-pointer truncate shadow-sm">
                             <option value="">Semua Fakultas</option>
                             @foreach($faculties as $fakultas)
                                 <option value="{{ $fakultas }}">{{ $fakultas }}</option>
@@ -271,7 +271,7 @@
                                         class="w-full text-left px-2.5 py-1.5 text-[10px] hover:bg-slate-105 rounded-lg font-bold text-slate-400">
                                     -- Semua Gedung --
                                 </button>
-                                <template x-for="b in buildingsList.filter(i => i.name.toLowerCase().includes(searchBuildingQuery.toLowerCase()))" :key="b.id">
+                                <template x-for="b in buildingsList.filter(i => (!filterFaculty || i.faculty === filterFaculty) && i.name.toLowerCase().includes(searchBuildingQuery.toLowerCase()))" :key="b.id">
                                     <button type="button" 
                                             @click="selectBuilding(b.name)"
                                             class="w-full text-left px-2.5 py-1.5 text-[10px] hover:bg-cyan-50 hover:text-cyan-700 rounded-lg transition-colors font-medium text-slate-700 truncate"
@@ -342,7 +342,13 @@
                 showBuildingList: false,
                 searchBuildingQuery: '',
                 selectedBuildingName: 'Semua Gedung',
-                buildingsList: {!! $buildings->map(fn($b) => ['id' => $b->id, 'name' => $b->nama_gedung])->toJson() !!},
+                buildingsList: @json($buildings->map(fn($b) => ['id' => $b->id, 'name' => $b->nama_gedung, 'faculty' => $b->fakultas ?? ''])->values()),
+                onFacultyChange() {
+                    if (this.filterBuilding && !this.buildingsList.some(b => b.name === this.filterBuilding && (!this.filterFaculty || b.faculty === this.filterFaculty))) {
+                        this.filterBuilding = '';
+                        this.selectedBuildingName = 'Semua Gedung';
+                    }
+                },
                 
                 selectedDate: new Date().getFullYear() + '-' + String(new Date().getMonth() + 1).padStart(2, '0') + '-' + String(new Date().getDate()).padStart(2, '0'),
                 currentTimelineData: [], 
