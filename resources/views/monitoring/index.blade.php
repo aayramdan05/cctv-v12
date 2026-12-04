@@ -340,7 +340,9 @@
                                class="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100 transition-all placeholder-slate-400 text-slate-700 shadow-sm">
                     </div>
                     
+                    @php($canFilterNode = in_array(auth()->user()->role ?? '', ['admin', 'superadmin']))
                     <div class="hidden sm:grid grid-cols-2 gap-2">
+                        @if($canFilterNode)
                         <!-- 1. NODE FILTER -->
                         <div class="relative group">
                             <i class="fas fa-server absolute left-2.5 top-1/2 transform -translate-y-1/2 text-slate-400 text-[10px] group-focus-within:text-cyan-500 transition-colors pointer-events-none"></i>
@@ -352,9 +354,10 @@
                             </select>
                             <i class="fas fa-chevron-down absolute right-2.5 top-1/2 transform -translate-y-1/2 text-slate-400 text-[9px] pointer-events-none"></i>
                         </div>
+                        @endif
 
                         <!-- 2. PENEMPATAN FILTER -->
-                        <div class="relative group">
+                        <div class="relative group {{ $canFilterNode ? '' : 'col-span-2' }}">
                             <i class="fas fa-door-open absolute left-2.5 top-1/2 transform -translate-y-1/2 text-slate-400 text-[10px] group-focus-within:text-cyan-500 transition-colors pointer-events-none"></i>
                             <select x-model="filterPlacement" class="w-full pl-7 pr-6 py-1.5 text-[10px] font-medium text-slate-600 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100 appearance-none transition-all cursor-pointer truncate shadow-sm">
                                 <option value="">Penempatan</option>
