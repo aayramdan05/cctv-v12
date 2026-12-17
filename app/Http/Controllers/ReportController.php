@@ -3,30 +3,29 @@
 namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use App\Models\Cctv;
 use App\Models\Building;
 use App\Models\Server;
-use Rap2hpoutre\FastExcel\FastExcel;
 use Barryvdh\DomPDF\Facade\Pdf;
 
 class ReportController extends Controller
 {
     /**
-     * Display the CCTV report view with filters.
+     * Build the base filtered CCTV query without expensive per-row subqueries.
      */
-    public function index(Request $request)
+    private function buildFilteredQuery(Request $request)
     {
-        \Illuminate\Support\Facades\Gate::authorize('report_view');
+        $query = Cctv::with(['building', 'server'])->orderBy('id');
 
-        $query = Cctv::with(['building', 'server'])->withAvg('recordings', 'size_mb');
-
-        // Apply filters
         if ($request->filled('search')) {
             $searchTerms = array_filter(explode(' ', strtolower($request->input('search'))));
             foreach ($searchTerms as $term) {
                 $query->where(function ($q) use ($term) {
-                    $q->where(\Illuminate\Support\Facades\DB::raw('LOWER(nama_cctv)'), 'like', "%{$term}%")
-                      ->orWhere(\Illuminate\Support\Facades\DB::raw('LOWER(kode_cctv)'), 'like', "%{$term}%")
+                    $q->where(DB::raw('LOWER(nama_cctv)'), 'like', "%{$term}%")
+                      ->orWhere(DB::raw('LOWER(kode_cctv)'), 'like', "%{$term}%")
                       ->orWhere('ip', 'like', "%{$term}%");
                 });
             }
@@ -48,102 +47,132 @@ class ReportController extends Controller
             $query->where('status', $request->input('status'));
         }
 
-        // Retrieve lists for dropdown filters
-        $buildings = Building::orderBy('nama_gedung')->get();
-        $servers = Server::orderBy('id')->get();
+        return $query;
+    }
 
-        // Paginate for web view (ajax supported)
-        $cctvs = $query->paginate(25)->withQueryString();
-
-        // Retrieve Top 10 CCTVs by Storage Size (Optimized & Cached for 1 hour)
-        $topStorageCctvs = \Illuminate\Support\Facades\Cache::remember('top_10_storage_cctvs', 3600, function () {
-            $topIds = \Illuminate\Support\Facades\DB::table('recordings')
-                ->select('cctv_id', \Illuminate\Support\Facades\DB::raw('AVG(size_mb) as avg_size'))
+    /**
+     * Cache average recording size per CCTV for 1 hour to avoid scanning recordings on every request.
+     */
+    private function getAvgRecordingSizes(): array
+    {
+        return Cache::remember('cctv_avg_recording_size_map', 3600, function () {
+            return DB::table('recordings')
+                ->select('cctv_id', DB::raw('AVG(size_mb) as avg_size'))
                 ->groupBy('cctv_id')
-                ->orderByDesc('avg_size')
-                ->limit(10)
-                ->get();
-                
-            $cctvs = Cctv::whereIn('id', $topIds->pluck('cctv_id'))->get()->keyBy('id');
-            
+                ->pluck('avg_size', 'cctv_id')
+                ->toArray();
+        });
+    }
+
+    /**
+     * Attach cached average recording sizes onto a collection of CCTVs.
+     */
+    private function attachAvgSizes(iterable $cctvs): void
+    {
+        $avgSizes = $this->getAvgRecordingSizes();
+        foreach ($cctvs as $cctv) {
+            $cctv->recordings_avg_size_mb = $avgSizes[$cctv->id] ?? 0;
+        }
+    }
+
+    /**
+     * Display the CCTV report view with filters.
+     */
+    public function index(Request $request)
+    {
+        Gate::authorize('report_view');
+
+        $cctvs = $this->buildFilteredQuery($request)->paginate(25)->withQueryString();
+        $this->attachAvgSizes($cctvs->getCollection());
+
+        $buildings = Cache::remember('report_buildings_list', 300, fn () => Building::orderBy('nama_gedung')->get());
+        $servers = Cache::remember('report_servers_list', 300, fn () => Server::orderBy('id')->get());
+
+        $topStorageCctvs = Cache::remember('top_10_storage_cctvs', 3600, function () {
+            $avgSizes = $this->getAvgRecordingSizes();
+            arsort($avgSizes);
+            $topIds = array_slice($avgSizes, 0, 10, true);
+
+            if (empty($topIds)) {
+                return collect();
+            }
+
+            $topCctvs = Cctv::whereIn('id', array_keys($topIds))->get()->keyBy('id');
             $result = collect();
-            foreach ($topIds as $top) {
-                if ($cctv = $cctvs->get($top->cctv_id)) {
-                    $cctv->recordings_avg_size_mb = $top->avg_size;
+            foreach ($topIds as $cctvId => $avgSize) {
+                if ($cctv = $topCctvs->get($cctvId)) {
+                    $cctv->recordings_avg_size_mb = $avgSize;
                     $result->push($cctv);
                 }
             }
             return $result;
         });
 
-        if ($request->ajax()) {
-            return view('reports.index', compact('cctvs', 'buildings', 'servers', 'topStorageCctvs'));
-        }
-
         return view('reports.index', compact('cctvs', 'buildings', 'servers', 'topStorageCctvs'));
     }
 
     /**
-     * Export the filtered CCTV dataset to CSV.
+     * Export the filtered CCTV dataset to CSV using streaming to avoid timeouts and high memory usage.
      */
     public function exportCsv(Request $request)
     {
-        \Illuminate\Support\Facades\Gate::authorize('report_view');
+        Gate::authorize('report_view');
 
-        $query = Cctv::with(['building', 'server'])->withAvg('recordings', 'size_mb');
+        $avgSizes = $this->getAvgRecordingSizes();
+        $query = $this->buildFilteredQuery($request);
+        $filename = 'Report_CCTV_' . date('Ymd_His') . '.csv';
 
-        // Apply same filters
-        if ($request->filled('search')) {
-            $search = $request->input('search');
-            $query->where(function ($q) use ($search) {
-                $q->where('nama_cctv', 'like', "%{$search}%")
-                  ->orWhere('kode_cctv', 'like', "%{$search}%")
-                  ->orWhere('ip', 'like', "%{$search}%");
+        return response()->streamDownload(function () use ($query, $avgSizes) {
+            $handle = fopen('php://output', 'w');
+            // UTF-8 BOM agar karakter terbaca rapi di Microsoft Excel
+            fwrite($handle, "\xEF\xBB\xBF");
+
+            fputcsv($handle, [
+                'No.',
+                'Kode CCTV',
+                'Nama CCTV',
+                'Merk CCTV',
+                'IP Address',
+                'Ukuran File / 15 Menit',
+                'Penempatan',
+                'Gedung',
+                'Kode Gedung',
+                'Fakultas',
+                'Server Node',
+                'IP Server',
+                'Latitude',
+                'Longitude',
+                'Status',
+            ]);
+
+            $no = 1;
+            $query->chunk(500, function ($cctvs) use ($handle, $avgSizes, &$no) {
+                foreach ($cctvs as $cctv) {
+                    $avgSize = $avgSizes[$cctv->id] ?? 0;
+                    fputcsv($handle, [
+                        $no++,
+                        $cctv->kode_cctv,
+                        $cctv->nama_cctv,
+                        $cctv->merk,
+                        $cctv->ip ?? '-',
+                        $avgSize ? round($avgSize, 2) . ' MB' : '0 MB',
+                        $cctv->penempatan,
+                        $cctv->building ? $cctv->building->nama_gedung : '-',
+                        $cctv->building ? $cctv->building->kode_gedung : '-',
+                        $cctv->building ? $cctv->building->fakultas : '-',
+                        $cctv->server ? $cctv->server->name : '-',
+                        $cctv->server ? $cctv->server->ip_address : '-',
+                        $cctv->lat ?? '-',
+                        $cctv->lng ?? '-',
+                        strtoupper($cctv->status),
+                    ]);
+                }
             });
-        }
 
-        if ($request->filled('building_id')) {
-            $query->where('building_id', $request->input('building_id'));
-        }
-
-        if ($request->filled('server_id')) {
-            $query->where('server_id', $request->input('server_id'));
-        }
-
-        if ($request->filled('penempatan')) {
-            $query->where('penempatan', $request->input('penempatan'));
-        }
-
-        if ($request->filled('status')) {
-            $query->where('status', $request->input('status'));
-        }
-
-        $cctvs = $query->get();
-
-        $exportData = [];
-        $no = 1;
-
-        foreach ($cctvs as $cctv) {
-            $exportData[] = [
-                'No.' => $no++,
-                'Kode CCTV' => $cctv->kode_cctv,
-                'Nama CCTV' => $cctv->nama_cctv,
-                'Merk CCTV' => $cctv->merk,
-                'IP Address' => $cctv->ip ?? '-',
-                'Ukuran File / 15 Menit' => $cctv->recordings_avg_size_mb ? round($cctv->recordings_avg_size_mb, 2) . ' MB' : '0 MB',
-                'Penempatan' => $cctv->penempatan,
-                'Gedung' => $cctv->building ? $cctv->building->nama_gedung : '-',
-                'Kode Gedung' => $cctv->building ? $cctv->building->kode_gedung : '-',
-                'Fakultas' => $cctv->building ? $cctv->building->fakultas : '-',
-                'Server Node' => $cctv->server ? $cctv->server->name : '-',
-                'IP Server' => $cctv->server ? $cctv->server->ip_address : '-',
-                'Latitude' => $cctv->lat ?? '-',
-                'Longitude' => $cctv->lng ?? '-',
-                'Status' => strtoupper($cctv->status),
-            ];
-        }
-
-        return (new FastExcel(collect($exportData)))->download('Report_CCTV_' . date('Ymd_His') . '.csv');
+            fclose($handle);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+        ]);
     }
 
     /**
@@ -151,41 +180,13 @@ class ReportController extends Controller
      */
     public function exportPdf(Request $request)
     {
-        \Illuminate\Support\Facades\Gate::authorize('report_view');
+        Gate::authorize('report_view');
 
-        $query = Cctv::with(['building', 'server'])->withAvg('recordings', 'size_mb');
-
-        // Apply same filters
-        if ($request->filled('search')) {
-            $search = $request->input('search');
-            $query->where(function ($q) use ($search) {
-                $q->where('nama_cctv', 'like', "%{$search}%")
-                  ->orWhere('kode_cctv', 'like', "%{$search}%")
-                  ->orWhere('ip', 'like', "%{$search}%");
-            });
-        }
-
-        if ($request->filled('building_id')) {
-            $query->where('building_id', $request->input('building_id'));
-        }
-
-        if ($request->filled('server_id')) {
-            $query->where('server_id', $request->input('server_id'));
-        }
-
-        if ($request->filled('penempatan')) {
-            $query->where('penempatan', $request->input('penempatan'));
-        }
-
-        if ($request->filled('status')) {
-            $query->where('status', $request->input('status'));
-        }
-
-        $cctvs = $query->get();
-
-        // Prevent memory timeouts on large downloads
         ini_set('max_execution_time', 300);
         ini_set('memory_limit', '512M');
+
+        $cctvs = $this->buildFilteredQuery($request)->get();
+        $this->attachAvgSizes($cctvs);
 
         $pdf = Pdf::loadView('reports.pdf', compact('cctvs'))
                   ->setPaper('a4', 'landscape');
