@@ -189,7 +189,13 @@ class ReportController extends Controller
         $this->attachAvgSizes($cctvs);
 
         $pdf = Pdf::loadView('reports.pdf', compact('cctvs'))
-                  ->setPaper('a4', 'landscape');
+                  ->setPaper('a4', 'landscape')
+                  ->setOption([
+                      'isRemoteEnabled' => false,
+                      'isPhpEnabled' => false,
+                      'isJavascriptEnabled' => false,
+                      'dpi' => 72,
+                  ]);
 
         return $pdf->download('Report_CCTV_' . date('Ymd_His') . '.pdf');
     }

@@ -44,33 +44,32 @@
             font-size: 9px;
             color: #64748b;
         }
-        table {
+        table.data-table {
             width: 100%;
-            border-collapse: collapse;
+            table-layout: fixed;
+            border-collapse: separate;
+            border-spacing: 0;
             margin-bottom: 10px;
         }
-        th {
+        table.data-table th {
             background-color: #f8fafc;
             color: #475569;
             font-weight: bold;
             text-align: left;
             border-bottom: 2px solid #cbd5e1;
-            padding: 6px 8px;
+            padding: 5px 6px;
             font-size: 9px;
             text-transform: uppercase;
         }
-        td {
-            padding: 6px 8px;
+        table.data-table td {
+            padding: 5px 6px;
             border-bottom: 1px solid #e2e8f0;
             vertical-align: middle;
-        }
-        tr:nth-child(even) {
-            background-color: #f8fafc;
+            word-wrap: break-word;
         }
         .badge {
             display: inline-block;
             padding: 2px 5px;
-            border-radius: 3px;
             font-size: 8px;
             font-weight: bold;
             text-align: center;
@@ -133,8 +132,9 @@
         </table>
     </div>
 
-    <!-- Data Table -->
-    <table>
+    <!-- Data Table (dipecah per 25 baris agar DomPDF tidak menghitung ulang 1 tabel raksasa) -->
+    @forelse($cctvs->chunk(25) as $chunkIndex => $chunk)
+    <table class="data-table" @if(!$loop->last) style="page-break-after: always;" @endif>
         <thead>
             <tr>
                 <th style="width: 3%;" class="text-center">No.</th>
@@ -151,9 +151,9 @@
             </tr>
         </thead>
         <tbody>
-            @forelse($cctvs as $index => $cctv)
+            @foreach($chunk as $cctv)
                 <tr>
-                    <td class="text-center">{{ $index + 1 }}</td>
+                    <td class="text-center">{{ ($chunkIndex * 25) + $loop->iteration }}</td>
                     <td class="font-mono" style="font-weight: bold; color: #0891b2;">{{ $cctv->kode_cctv }}</td>
                     <td>
                         <div style="font-weight: bold; color: #1e293b;">{{ $cctv->nama_cctv }}</div>
@@ -190,15 +190,20 @@
                         @endif
                     </td>
                 </tr>
-            @empty
-                <tr>
-                    <td colspan="11" class="text-center" style="padding: 20px; color: #94a3b8;">
-                        Tidak ada data CCTV.
-                    </td>
-                </tr>
-            @endforelse
+            @endforeach
         </tbody>
     </table>
+    @empty
+    <table class="data-table">
+        <tbody>
+            <tr>
+                <td colspan="11" class="text-center" style="padding: 20px; color: #94a3b8;">
+                    Tidak ada data CCTV.
+                </td>
+            </tr>
+        </tbody>
+    </table>
+    @endforelse
 
     <!-- Footer Section -->
     <div class="footer">
