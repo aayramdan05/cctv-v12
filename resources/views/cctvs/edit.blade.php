@@ -195,13 +195,20 @@
                     </div>
 
                     <div>
-                        <label class="block text-sm font-semibold text-slate-700 mb-2">Status Sistem</label>
-                        <select name="status" class="w-full px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 focus:ring-2 focus:ring-cyan-200">
-                            <option value="online" {{ old('status', $cctv->status) == 'online' ? 'selected' : '' }}>🟢 Online</option>
-                            <option value="offline" {{ old('status', $cctv->status) == 'offline' ? 'selected' : '' }}>🔴 Offline</option>
-                            <option value="maintenance" {{ old('status', $cctv->status) == 'maintenance' ? 'selected' : '' }}>🟠 Maintenance</option>
-                        </select>
-                        <p class="text-xs text-slate-400 mt-1">Status akan terupdate otomatis oleh sistem setiap 5 menit.</p>
+                        <label class="block text-sm font-semibold text-slate-700 mb-2">Status Sistem (Otomatis)</label>
+                        <div class="w-full px-4 py-2.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 flex items-center justify-between cursor-not-allowed">
+                            <span class="font-semibold text-sm">
+                                @if($cctv->status == 'online')
+                                    🟢 Online
+                                @elseif($cctv->status == 'offline')
+                                    🔴 Offline
+                                @else
+                                    🟠 {{ ucfirst($cctv->status) }}
+                                @endif
+                            </span>
+                            <span class="text-[11px] font-medium text-slate-400 uppercase tracking-wider">Read-only</span>
+                        </div>
+                        <p class="text-xs text-slate-400 mt-1">Status diperbarui otomatis setiap 1 menit oleh sistem berdasarkan kondisi ping kamera.</p>
                     </div>
 
                     <div>

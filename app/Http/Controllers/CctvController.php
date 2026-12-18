@@ -162,7 +162,6 @@ class CctvController extends Controller
                 'penempatan'     => 'required|in:Indoor,Outdoor',
                 'lat'            => 'nullable|numeric',
                 'lng'            => 'nullable|numeric',
-                'status'        => 'required|in:online,offline,maintenance',
                 'is_exception'  => 'nullable|boolean',
             ]);
 

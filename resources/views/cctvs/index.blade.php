@@ -252,6 +252,10 @@
                                     <i class="fas text-[10px] ml-1 transition-opacity" :class="sortBy === 'server_id' ? (sortDir === 'asc' ? 'fa-sort-up text-cyan-500' : 'fa-sort-down text-cyan-500') : 'fa-sort text-slate-300 opacity-0 group-hover:opacity-100'"></i>
                                 </th>
                                 <th class="pb-4 font-semibold">Penempatan</th>
+                                <th class="pb-4 font-semibold cursor-pointer hover:text-cyan-500 transition-colors group" @click="handleSort('status')">
+                                    Status
+                                    <i class="fas text-[10px] ml-1 transition-opacity" :class="sortBy === 'status' ? (sortDir === 'asc' ? 'fa-sort-up text-cyan-500' : 'fa-sort-down text-cyan-500') : 'fa-sort text-slate-300 opacity-0 group-hover:opacity-100'"></i>
+                                </th>
                                 @canany(['cctv_edit', 'cctv_delete'])
                                 <th class="pb-4 pr-4 text-right font-semibold">Aksi</th>
                                 @endcanany
@@ -290,6 +294,21 @@
                                             </span>
                                         @endif
                                     </td>
+                                    <td class="py-4">
+                                        @if($cctv->status === 'online')
+                                            <span class="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-100 text-emerald-700 rounded-full text-[10px] font-bold uppercase">
+                                                <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> Online
+                                            </span>
+                                        @elseif($cctv->status === 'offline')
+                                            <span class="inline-flex items-center gap-1 px-2.5 py-1 bg-red-100 text-red-700 rounded-full text-[10px] font-bold uppercase">
+                                                <span class="w-1.5 h-1.5 rounded-full bg-red-500"></span> Offline
+                                            </span>
+                                        @else
+                                            <span class="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-100 text-amber-700 rounded-full text-[10px] font-bold uppercase">
+                                                <span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span> {{ ucfirst($cctv->status ?? 'Unknown') }}
+                                            </span>
+                                        @endif
+                                    </td>
                                     @canany(['cctv_edit', 'cctv_delete'])
                                     <td class="py-4 pr-4 text-right space-x-2">
                                         @can('cctv_edit')
@@ -309,7 +328,7 @@
                                     @endcanany
                                 </tr>
                             @empty
-                                <tr><td colspan="6" class="py-12 text-center text-slate-400">Belum ada data kamera.</td></tr>
+                                <tr><td colspan="9" class="py-12 text-center text-slate-400">Belum ada data kamera.</td></tr>
                             @endforelse
                         </tbody>
                     </table>
