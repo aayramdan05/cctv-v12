@@ -23,10 +23,14 @@ class ReportController extends Controller
         if ($request->filled('search')) {
             $searchTerms = array_filter(explode(' ', strtolower($request->input('search'))));
             foreach ($searchTerms as $term) {
-                $query->where(function ($q) use ($term) {
+                $cleanId = ltrim($term, '#');
+                $query->where(function ($q) use ($term, $cleanId) {
                     $q->where(DB::raw('LOWER(nama_cctv)'), 'like', "%{$term}%")
                       ->orWhere(DB::raw('LOWER(kode_cctv)'), 'like', "%{$term}%")
                       ->orWhere('ip', 'like', "%{$term}%");
+                    if (ctype_digit($cleanId)) {
+                        $q->orWhere('id', (int) $cleanId);
+                    }
                 });
             }
         }

@@ -19,11 +19,15 @@ class CctvController extends Controller
 
         // Filter Pencarian
         if ($request->filled('search')) {
-            $search = $request->search;
-            $query->where(function($q) use ($search) {
+            $search = trim($request->search);
+            $cleanId = ltrim($search, '#');
+            $query->where(function($q) use ($search, $cleanId) {
                 $q->where('nama_cctv', 'ilike', "%{$search}%")
                   ->orWhere('kode_cctv', 'ilike', "%{$search}%")
                   ->orWhere('ip', 'ilike', "%{$search}%");
+                if (ctype_digit($cleanId)) {
+                    $q->orWhere('id', (int) $cleanId);
+                }
             });
         }
 
