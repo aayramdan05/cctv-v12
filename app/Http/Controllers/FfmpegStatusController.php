@@ -100,11 +100,18 @@ class FfmpegStatusController extends Controller
         $path = storage_path("app/public/{$filename}");
         
         if ($driver === 'mysql') {
-            $passwordOption = $password ? "--password={$password}" : "";
-            $command = "mysqldump --user={$username} {$passwordOption} --host={$host} {$database} > \"{$path}\"";
+            $passwordOption = $password ? '--password=' . escapeshellarg($password) : '';
+            $command = 'mysqldump --user=' . escapeshellarg($username)
+                . ($passwordOption ? ' ' . $passwordOption : '')
+                . ' --host=' . escapeshellarg($host)
+                . ' ' . escapeshellarg($database)
+                . ' > ' . escapeshellarg($path);
         } elseif ($driver === 'pgsql') {
-            putenv("PGPASSWORD={$password}");
-            $command = "pg_dump -U {$username} -h {$host} -d {$database} > \"{$path}\"";
+            putenv('PGPASSWORD=' . $password);
+            $command = 'pg_dump -U ' . escapeshellarg($username)
+                . ' -h ' . escapeshellarg($host)
+                . ' -d ' . escapeshellarg($database)
+                . ' > ' . escapeshellarg($path);
         } else {
             return back()->with('error', 'Unsupported database driver for backup');
         }

@@ -144,7 +144,6 @@ Route::middleware(['auth', 'verified', 'dashboard.access'])->group(function () {
     Route::get('/map-monitoring', [MapController::class, 'index'])->name('map.index');
     Route::get('/api/map/cctvs', [MapController::class, 'getCctvData'])->name('api.map.cctvs');
     Route::post('/api/map/update-coords', [MapController::class, 'updateCoordinates'])->name('api.map.update-coords');
-    Route::get('/api/map/proxy-stream', [MapController::class, 'streamProxy'])->name('api.map.proxy');
 });
 
 // --- GROUP 2: INFRASTRUCTURE & REPORTS (Dinamis Berbasis Permission) ---
@@ -220,8 +219,8 @@ Route::get('/cek-status-user', function (Request $request) {
 // Route ini dipanggil internal oleh Nginx sebelum mengizinkan akses video
 Route::get('/auth-video', function (Request $request) {
     
-    // 1. CEK LOGIN SESSION (Wajib Login Web)
-    if (!Auth::check()) {
+    // 1. CEK LOGIN SESSION & STATUS AKTIF (Wajib Login Web & Tidak Pending/Deactivated)
+    if (!Auth::check() || in_array(Auth::user()->status, ['pending', 'deactivated'], true)) {
         return response('Unauthorized', 401);
     }
     

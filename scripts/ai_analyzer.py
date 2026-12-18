@@ -1056,11 +1056,16 @@ class CctvAiAnalyzer:
     def _push_to_master(self, event_data):
         """POST event data ke Laravel API Master (/api/ai-events)"""
         url = f"{self.master_url.rstrip('/')}/api/ai-events"
+        sync_token = os.getenv('SYNC_TOKEN', 'secret_unpad_cctv_2026')
         try:
             req = urllib.request.Request(
                 url,
                 data=json.dumps(event_data).encode('utf-8'),
-                headers={'Content-Type': 'application/json', 'Accept': 'application/json'}
+                headers={
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                    'Authorization': f'Bearer {sync_token}',
+                }
             )
             with urllib.request.urlopen(req, timeout=3.0) as resp:
                 print(f"[SYNC] Event berhasil dikirim ke Master Laravel (Status: {resp.status})")

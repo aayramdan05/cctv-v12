@@ -302,6 +302,12 @@ class IntelligentController extends Controller
      */
     public function storeEvent(Request $request)
     {
+        $secret = env('SYNC_TOKEN', 'secret_unpad_cctv_2026');
+        $token = $request->bearerToken() ?: $request->header('X-Sync-Token') ?: $request->query('token');
+        if (!$token || !hash_equals((string) $secret, (string) $token)) {
+            return response()->json(['error' => 'Unauthorized: Invalid Token'], 401);
+        }
+
         $validated = $request->validate([
             'cctv_id' => 'required|integer',
             'recording_id' => 'nullable|integer',
